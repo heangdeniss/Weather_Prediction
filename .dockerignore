@@ -1,0 +1,7 @@
+.git
+.serena
+.venv
+venv
+**/__pycache__
+**/*.pyc
+ml/scheduler.log

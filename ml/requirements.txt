@@ -1,0 +1,6 @@
+pandas==2.2.3
+psycopg2-binary==2.9.10
+SQLAlchemy==2.0.36
+scikit-learn==1.8.0
+joblib==1.4.2
+apscheduler==3.10.4

@@ -1,0 +1,172 @@
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+    networks:
+      - weather_net
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    depends_on:
+      - zookeeper
+    ports:
+      # Use kafka:9092 inside Docker, localhost:29092 from your host machine.
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    networks:
+      - weather_net
+
+  postgres_dw:
+    build:
+      context: ./postgres
+    ports:
+      # Host port 5433 avoids conflict if your computer already has PostgreSQL on 5432.
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-123}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - weather_net
+
+  pgadmin:
+    image: dpage/pgadmin4:8.12
+    depends_on:
+      - postgres_dw
+    ports:
+      - "5050:80"
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-admin@admin.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-admin}
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    networks:
+      - weather_net
+
+  weather_producer:
+    build:
+      context: ./producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      WEATHER_API_KEY: ${WEATHER_API_KEY}
+      WEATHER_CITY: ${WEATHER_CITY:-London}
+      WEATHER_API_BASE_URL: http://api.weatherapi.com/v1/current.json
+      WEATHER_AQI: "no"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: weather_raw
+      PRODUCER_INTERVAL_SECONDS: ${PRODUCER_INTERVAL_SECONDS:-30}
+    restart: unless-stopped
+    networks:
+      - weather_net
+
+  spark_streaming:
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres_dw:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: weather_raw
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres_dw}
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-123}
+      CHECKPOINT_LOCATION: /tmp/checkpoints/weather_streaming
+    volumes:
+      - spark_checkpoints:/tmp/checkpoints
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[*]
+      - --packages
+      - org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1,org.postgresql:postgresql:42.7.3
+      - /opt/spark_jobs/weather_streaming_job.py
+    restart: unless-stopped
+    networks:
+      - weather_net
+
+  ml_retrainer:
+    build:
+      context: ./ml
+    depends_on:
+      postgres_dw:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres_dw}
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-123}
+    # Automatically refresh training data and retrain model every 15 minutes
+    command: python schedule_data_refresh.py
+    volumes:
+      - ml_models:/app/model
+    restart: unless-stopped
+    networks:
+      - weather_net
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    depends_on:
+      postgres_dw:
+        condition: service_healthy
+    ports:
+      - "8501:8501"
+    environment:
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres_dw}
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-123}
+      MODEL_DIR: /app/ml_model
+    volumes:
+      - ml_models:/app/ml_model:ro
+    restart: unless-stopped
+    networks:
+      - weather_net
+
+volumes:
+  postgres_data:
+  pgadmin_data:
+  spark_checkpoints:
+  zookeeper_data:
+  ml_models:
+
+networks:
+  weather_net:
+    driver: bridge
